@@ -2,7 +2,7 @@
 name = "tinyimage"
 version = "1.0.0"
 edition = "2021"
-description = "把 PNG / JPG 图片压缩到约 50 KB 的 Windows 小工具"
+description = "把 PNG / JPG / JPEG 图片压缩到指定体积的 Windows 小工具（高 / 中 / 低三档）"
 
 [[bin]]
 name = "tinyimage"

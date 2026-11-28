@@ -48,13 +48,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
-use crate::compress::{self, CompressionResult};
+use crate::compress::{self, CompressionMode, CompressionResult};
 
 const APP_CLASS: PCWSTR = w!("TinyImageWindow");
 const WM_APP_DONE: u32 = WM_APP + 1;
 
 const BASE_WIDTH: f32 = 660.0;
-const BASE_HEIGHT: f32 = 480.0;
+const BASE_HEIGHT: f32 = 510.0;
 
 static WORKER_RESULT: Mutex<Option<Result<CompressionResult, String>>> = Mutex::new(None);
 
@@ -150,6 +150,14 @@ fn make_font(size: f32, weight: i32, scale: f32) -> HFONT {
     }
 }
 
+fn subtitle_text(mode: CompressionMode) -> String {
+    format!(
+        "PNG / JPG / JPEG 图片 · {}压缩 · 目标约 {}",
+        mode.label(),
+        mode.range_label()
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
@@ -160,6 +168,7 @@ enum Hit {
     Drop,
     Choose,
     Open,
+    Mode(CompressionMode),
 }
 
 struct Ui {
@@ -174,6 +183,8 @@ struct Ui {
     drop_rect: RECT,
     choose_rect: RECT,
     open_rect: RECT,
+    mode_rects: [RECT; 3],
+    mode: CompressionMode,
     hover: Hit,
     pressed: Option<Hit>,
     busy: bool,
@@ -200,14 +211,13 @@ impl Ui {
             drop_rect: RECT::default(),
             choose_rect: RECT::default(),
             open_rect: RECT::default(),
+            mode_rects: [RECT::default(); 3],
+            mode: CompressionMode::Medium,
             hover: Hit::None,
             pressed: None,
             busy: false,
             output: None,
-            subtitle: format!(
-                "PNG / JPG 图片 · 目标 {} KB · 优先保留清晰度",
-                compress::TARGET_BYTES / 1024
-            ),
+            subtitle: subtitle_text(CompressionMode::Medium),
             file_line: "尚未选择图片".to_string(),
             result_line: "拖入图片，几秒完成".to_string(),
             detail_line: "支持 PNG / JPG / JPEG · 一次一张 · 原图自动备份".to_string(),
@@ -227,23 +237,36 @@ impl Ui {
         let padding = sc(30.0, s);
         let right = (self.client_w - padding).max(padding + sc(100.0, s));
 
+        // 三个压缩模式按钮，平分内容宽度。
+        let mode_top = sc(86.0, s);
+        let mode_bottom = sc(126.0, s);
+        let mode_gap = sc(10.0, s);
+        let mode_width = ((right - padding - mode_gap * 2) / 3).max(1);
+        for (i, rect) in self.mode_rects.iter_mut().enumerate() {
+            let left = padding + (mode_width + mode_gap) * i as i32;
+            rect.left = left;
+            rect.top = mode_top;
+            rect.right = left + mode_width;
+            rect.bottom = mode_bottom;
+        }
+
         self.drop_rect = RECT {
             left: padding,
-            top: sc(96.0, s),
+            top: sc(138.0, s),
             right,
-            bottom: sc(246.0, s),
+            bottom: sc(288.0, s),
         };
         self.choose_rect = RECT {
             left: padding,
-            top: sc(396.0, s),
+            top: sc(436.0, s),
             right: padding + sc(160.0, s),
-            bottom: sc(436.0, s),
+            bottom: sc(476.0, s),
         };
         self.open_rect = RECT {
             left: padding + sc(172.0, s),
-            top: sc(396.0, s),
+            top: sc(436.0, s),
             right: padding + sc(342.0, s),
-            bottom: sc(436.0, s),
+            bottom: sc(476.0, s),
         };
     }
 
@@ -268,9 +291,20 @@ impl Ui {
             Hit::Open
         } else if point_in(self.drop_rect, x, y) {
             Hit::Drop
+        } else if let Some(mode) = self.mode_at(x, y) {
+            Hit::Mode(mode)
         } else {
             Hit::None
         }
+    }
+
+    fn mode_at(&self, x: i32, y: i32) -> Option<CompressionMode> {
+        for (i, rect) in self.mode_rects.iter().enumerate() {
+            if point_in(*rect, x, y) {
+                return Some(CompressionMode::ALL[i]);
+            }
+        }
+        None
     }
 
     unsafe fn paint(&self, hdc: HDC) {
@@ -313,6 +347,10 @@ impl Ui {
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
 
+        for (i, mode) in CompressionMode::ALL.iter().enumerate() {
+            self.paint_mode_button(hdc, self.mode_rects[i], *mode);
+        }
+
         let drop_hovered = !self.busy && self.hover == Hit::Drop;
         round_rect(
             hdc,
@@ -328,9 +366,9 @@ impl Ui {
             "↓",
             RECT {
                 left: self.drop_rect.left,
-                top: sc(106.0, s),
+                top: sc(148.0, s),
                 right: self.drop_rect.right,
-                bottom: sc(140.0, s),
+                bottom: sc(182.0, s),
             },
             self.fonts.drop,
             ACCENT,
@@ -338,12 +376,12 @@ impl Ui {
         );
         draw_text(
             hdc,
-            "把 PNG / JPG 拖到这里",
+            "把 PNG / JPG / JPEG 拖到这里",
             RECT {
                 left: self.drop_rect.left,
-                top: sc(144.0, s),
+                top: sc(186.0, s),
                 right: self.drop_rect.right,
-                bottom: sc(174.0, s),
+                bottom: sc(216.0, s),
             },
             self.fonts.drop,
             TEXT,
@@ -354,9 +392,9 @@ impl Ui {
             "或点击下方「选择图片」",
             RECT {
                 left: self.drop_rect.left,
-                top: sc(180.0, s),
+                top: sc(222.0, s),
                 right: self.drop_rect.right,
-                bottom: sc(204.0, s),
+                bottom: sc(246.0, s),
             },
             self.fonts.drop_sub,
             MUTED,
@@ -368,9 +406,9 @@ impl Ui {
             &self.file_line,
             RECT {
                 left: padding,
-                top: sc(258.0, s),
+                top: sc(300.0, s),
                 right,
-                bottom: sc(282.0, s),
+                bottom: sc(324.0, s),
             },
             self.fonts.body,
             MUTED,
@@ -381,9 +419,9 @@ impl Ui {
             &self.result_line,
             RECT {
                 left: padding,
-                top: sc(288.0, s),
+                top: sc(330.0, s),
                 right,
-                bottom: sc(318.0, s),
+                bottom: sc(360.0, s),
             },
             self.fonts.result,
             self.result_color,
@@ -394,9 +432,9 @@ impl Ui {
             &self.detail_line,
             RECT {
                 left: padding,
-                top: sc(324.0, s),
+                top: sc(366.0, s),
                 right,
-                bottom: sc(380.0, s),
+                bottom: sc(420.0, s),
             },
             self.fonts.body,
             MUTED,
@@ -425,9 +463,9 @@ impl Ui {
             "原图自动备份，不会丢失",
             RECT {
                 left: right - sc(250.0, s),
-                top: sc(406.0, s),
+                top: sc(446.0, s),
                 right,
-                bottom: sc(428.0, s),
+                bottom: sc(468.0, s),
             },
             self.fonts.footer,
             MUTED,
@@ -494,6 +532,57 @@ impl Ui {
         draw_text(
             hdc,
             label,
+            text_rect,
+            self.fonts.button,
+            foreground,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+
+    fn paint_mode_button(&self, hdc: HDC, rect: RECT, mode: CompressionMode) {
+        let s = self.scale;
+        let selected = self.mode == mode;
+        let hovered = !self.busy && self.hover == Hit::Mode(mode);
+        let pressed = hovered && self.pressed == Some(Hit::Mode(mode));
+
+        let (background, foreground, border) = if selected {
+            let bg = if pressed {
+                ACCENT_DARK
+            } else if hovered {
+                ACCENT_HOVER
+            } else {
+                ACCENT
+            };
+            (bg, WHITE, bg)
+        } else if hovered {
+            (SOFT_HOVER, TEXT, SOFT_BORDER_HOVER)
+        } else {
+            (CARD, TEXT, BORDER)
+        };
+
+        round_rect(
+            hdc,
+            rect,
+            sc(10.0, s),
+            background,
+            border,
+            sc(1.0, s).max(1),
+        );
+
+        let text_rect = if pressed {
+            RECT {
+                left: rect.left,
+                top: rect.top + sc(1.0, s),
+                right: rect.right,
+                bottom: rect.bottom + sc(1.0, s),
+            }
+        } else {
+            rect
+        };
+
+        draw_text(
+            hdc,
+            mode.button_label(),
             text_rect,
             self.fonts.button,
             foreground,
@@ -600,6 +689,7 @@ unsafe fn start_compress(hwnd: HWND, ui: &mut Ui, path: PathBuf) {
     let size = std::fs::metadata(&path)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
+    let mode = ui.mode;
 
     ui.busy = true;
     ui.hover = Hit::None;
@@ -613,7 +703,7 @@ unsafe fn start_compress(hwnd: HWND, ui: &mut Ui, path: PathBuf) {
 
     let raw_hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let result = compress::compress_file(&path);
+        let result = compress::compress_file(&path, mode);
         if let Ok(mut slot) = WORKER_RESULT.lock() {
             *slot = Some(result);
         }
@@ -643,8 +733,8 @@ unsafe fn finish_compress(hwnd: HWND, ui: &mut Ui) {
             if result.skipped {
                 ui.result_line = "无需压缩".to_string();
                 ui.detail_line = format!(
-                    "{}×{} · 原图已经在 65 KB 以内，未修改任何文件",
-                    result.output_width, result.output_height
+                    "{}×{} · 原图已在目标范围（{}）内，未修改任何文件",
+                    result.output_width, result.output_height, ui.mode.range_label()
                 );
                 ui.result_color = SUCCESS;
             } else {
@@ -932,6 +1022,12 @@ unsafe extern "system" fn wndproc(
                                 open_in_explorer(&path);
                             }
                         }
+                        Hit::Mode(mode) => {
+                            if ui.mode != mode {
+                                ui.mode = mode;
+                                ui.subtitle = subtitle_text(mode);
+                            }
+                        }
                         Hit::None => {}
                     }
                 }
@@ -1145,7 +1241,7 @@ pub fn run() -> Result<(), String> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             APP_CLASS,
-            w!("tinyimage · 图片压缩到 50 KB"),
+            w!("tinyimage · 图片压缩"),
             style,
             x,
             y,

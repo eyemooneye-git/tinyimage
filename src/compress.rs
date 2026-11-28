@@ -1,7 +1,9 @@
 //! 图片压缩核心逻辑。
 //!
-//! 目标：把几 MB 的 PNG / JPG 压到 50 KB 左右。
-//! 可接受区间 35–65 KB，硬上限 100 KB。
+//! 提供「高 / 中 / 低」三档压缩模式，把 PNG / JPG / JPEG 压到对应的体积区间：
+//! - 高：约 2–5 MB，尽量保留分辨率与清晰度；
+//! - 中：约 200 KB–2 MB；
+//! - 低：约 <200 KB，体积优先。
 //!
 //! 策略：
 //! - JPG：优先保留分辨率，二分搜索 JPEG 质量；如果质量太低仍超标，再按比例缩小尺寸。
@@ -17,14 +19,88 @@ use image::metadata::Orientation;
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
 
-/// 理想目标体积。
-pub const TARGET_BYTES: u64 = 50 * 1024;
-/// 可接受的下限（比目标小 30%）。
-pub const ACCEPT_LOW: u64 = 35 * 1024;
-/// 可接受的上限（比目标大 30%）。
-pub const ACCEPT_HIGH: u64 = 65 * 1024;
-/// 绝对不允许超过的上限。
-pub const HARD_MAX: u64 = 100 * 1024;
+const KB: u64 = 1024;
+const MB: u64 = 1024 * 1024;
+
+/// 压缩模式，决定目标体积区间。
+///
+/// 算法会尽量贴近区间上限（`accept_high`），只有当结果明显小于下限
+/// （`accept_low`）时才回退到更大的分辨率，因此输出通常落在区间内。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompressionMode {
+    /// 高：约 2–5 MB。
+    High,
+    /// 中：约 200 KB–2 MB。
+    Medium,
+    /// 低：约 <200 KB。
+    Low,
+}
+
+impl CompressionMode {
+    pub const ALL: [CompressionMode; 3] =
+        [CompressionMode::High, CompressionMode::Medium, CompressionMode::Low];
+
+    /// 界面上的短标签（高 / 中 / 低）。
+    pub fn label(&self) -> &'static str {
+        match self {
+            CompressionMode::High => "高",
+            CompressionMode::Medium => "中",
+            CompressionMode::Low => "低",
+        }
+    }
+
+    /// 界面上的目标体积区间描述。
+    pub fn range_label(&self) -> &'static str {
+        match self {
+            CompressionMode::High => "2–5 MB",
+            CompressionMode::Medium => "200 KB–2 MB",
+            CompressionMode::Low => "<200 KB",
+        }
+    }
+
+    /// 模式按钮上的一行标签，含体积区间。
+    pub fn button_label(&self) -> &'static str {
+        match self {
+            CompressionMode::High => "高 · 2–5 MB",
+            CompressionMode::Medium => "中 · 200 KB–2 MB",
+            CompressionMode::Low => "低 · <200 KB",
+        }
+    }
+
+    /// 体积区间的下限；低模式无下限，越小越好。
+    fn accept_low(&self) -> u64 {
+        match self {
+            CompressionMode::High => 2 * MB,
+            CompressionMode::Medium => 200 * KB,
+            CompressionMode::Low => 0,
+        }
+    }
+
+    /// 体积区间的上限（算法会尽量贴近它）。
+    fn accept_high(&self) -> u64 {
+        match self {
+            CompressionMode::High => 5 * MB,
+            CompressionMode::Medium => 2 * MB,
+            CompressionMode::Low => 200 * KB,
+        }
+    }
+
+    /// 绝对不允许超过的上限。
+    fn hard_max(&self) -> u64 {
+        self.accept_high()
+    }
+}
+
+/// 把字节数格式化成人类可读文本，用于错误提示。
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes >= MB {
+        format!("{:.2} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 const QUALITY_PROBE: u8 = 72;
 const QUALITY_MIN: u8 = 35;
@@ -63,11 +139,11 @@ impl CompressionResult {
 /// 压缩一张图片。
 ///
 /// 成功压缩时：
-/// 1. 原文件重命名为 `<名字>_bak.<扩展名>`（重名时自动加序号）；
+/// 1. 原文件重命名为 `<名字>_0.<扩展名>`（重名时继续追加 `_0`）；
 /// 2. 压缩结果写到原文件名。
 ///
-/// 如果原图已经不超过 65 KB，则直接返回 `skipped = true`，不改动任何文件。
-pub fn compress_file(path: &Path) -> Result<CompressionResult, String> {
+/// 如果原图已经落在所选模式的目标区间内，则直接返回 `skipped = true`，不改动任何文件。
+pub fn compress_file(path: &Path, mode: CompressionMode) -> Result<CompressionResult, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -91,7 +167,7 @@ pub fn compress_file(path: &Path) -> Result<CompressionResult, String> {
         }
     }
 
-    if original_bytes <= ACCEPT_HIGH {
+    if original_bytes <= mode.accept_high() {
         return Ok(CompressionResult {
             path: path.to_path_buf(),
             backup: None,
@@ -101,21 +177,25 @@ pub fn compress_file(path: &Path) -> Result<CompressionResult, String> {
             original_height,
             output_width: original_width,
             output_height: original_height,
-            note: "原图已在 65 KB 以内，无需压缩".to_string(),
+            note: format!(
+                "原图已在目标范围（{}）内，无需压缩",
+                mode.range_label()
+            ),
             skipped: true,
         });
     }
 
     let (out, output_width, output_height, note) = match format {
-        ImageFormat::Jpeg => compress_jpeg(&img)?,
-        ImageFormat::Png => compress_png(&img)?,
+        ImageFormat::Jpeg => compress_jpeg(&img, mode)?,
+        ImageFormat::Png => compress_png(&img, mode)?,
         _ => unreachable!(),
     };
 
-    if out.len() as u64 > HARD_MAX {
+    if out.len() as u64 > mode.hard_max() {
         return Err(format!(
-            "压缩结果仍有 {} KB，超过 100 KB 上限，已取消写入",
-            out.len() / 1024
+            "压缩结果仍有 {}，超过「{}」模式上限，已取消写入",
+            fmt_bytes(out.len() as u64),
+            mode.range_label()
         ));
     }
 
@@ -178,34 +258,40 @@ fn decode_image(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
 // JPEG
 // ---------------------------------------------------------------------------
 
-fn compress_jpeg(base: &DynamicImage) -> Result<(Vec<u8>, u32, u32, String), String> {
+fn compress_jpeg(
+    base: &DynamicImage,
+    mode: CompressionMode,
+) -> Result<(Vec<u8>, u32, u32, String), String> {
+    let accept_low = mode.accept_low();
+    let accept_high = mode.accept_high();
+
     let (width, height) = base.dimensions();
     let min_scale = min_scale_for(width, height, MIN_SHORT_EDGE);
 
-    // 找到“质量 72 能压进 65 KB”的最大尺寸。
+    // 找到“质量 72 能压进目标上限”的最大尺寸。
     let scale = find_scale(min_scale, |s| {
         encode_jpeg_at(base, s, QUALITY_PROBE)
-            .map(|bytes| bytes.len() as u64 <= ACCEPT_HIGH)
+            .map(|bytes| bytes.len() as u64 <= accept_high)
             .unwrap_or(false)
     });
 
     let mut img = resize_dynamic(base, scale);
-    let (mut bytes, mut quality) = best_quality_at(|q| encode_jpeg(&img, q))?
+    let (mut bytes, mut quality) = best_quality_at(accept_high, |q| encode_jpeg(&img, q))?
         .ok_or_else(|| "无法在目标体积内完成 JPEG 压缩".to_string())?;
 
     // 极少见的兜底：继续缩小，直到满足可接受上限。
     let mut current_scale = scale;
-    while bytes.len() as u64 > ACCEPT_HIGH && current_scale > 0.03 {
+    while bytes.len() as u64 > accept_high && current_scale > 0.03 {
         current_scale *= 0.8;
         img = resize_dynamic(base, current_scale);
-        if let Some((b, q)) = best_quality_at(|q| encode_jpeg(&img, q))? {
+        if let Some((b, q)) = best_quality_at(accept_high, |q| encode_jpeg(&img, q))? {
             bytes = b;
             quality = q;
         }
     }
 
     // 如果压出来远小于目标，说明还有体积预算，可以换更大的分辨率。
-    if (bytes.len() as u64) < ACCEPT_LOW && current_scale < 0.999 {
+    if (bytes.len() as u64) < accept_low && current_scale < 0.999 {
         let mut s = current_scale;
         for _ in 0..3 {
             s = (s * 1.15).min(1.0);
@@ -213,13 +299,13 @@ fn compress_jpeg(base: &DynamicImage) -> Result<(Vec<u8>, u32, u32, String), Str
                 break;
             }
             let bigger = resize_dynamic(base, s);
-            match best_quality_at(|q| encode_jpeg(&bigger, q))? {
+            match best_quality_at(accept_high, |q| encode_jpeg(&bigger, q))? {
                 Some((b, q)) if q >= 50 && b.len() as u64 > bytes.len() as u64 => {
                     bytes = b;
                     quality = q;
                     current_scale = s;
                     img = bigger;
-                    if bytes.len() as u64 >= ACCEPT_LOW {
+                    if bytes.len() as u64 >= accept_low {
                         break;
                     }
                 }
@@ -228,10 +314,11 @@ fn compress_jpeg(base: &DynamicImage) -> Result<(Vec<u8>, u32, u32, String), Str
         }
     }
 
-    if bytes.len() as u64 > HARD_MAX {
+    if bytes.len() as u64 > mode.hard_max() {
         return Err(format!(
-            "压缩结果仍有 {} KB，超过 100 KB 上限",
-            bytes.len() / 1024
+            "压缩结果仍有 {}，超过「{}」模式上限",
+            fmt_bytes(bytes.len() as u64),
+            mode.range_label()
         ));
     }
 
@@ -294,22 +381,27 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
 // PNG
 // ---------------------------------------------------------------------------
 
-fn compress_png(base: &DynamicImage) -> Result<(Vec<u8>, u32, u32, String), String> {
+fn compress_png(
+    base: &DynamicImage,
+    mode: CompressionMode,
+) -> Result<(Vec<u8>, u32, u32, String), String> {
+    let accept_high = mode.accept_high();
+
     let (width, height) = base.dimensions();
     let base_rgba = base.to_rgba8();
     let min_scale = min_scale_for(width, height, MIN_SHORT_EDGE);
 
-    // 找到“256 色 PNG 能压进 65 KB”的最大尺寸。
+    // 找到“256 色 PNG 能压进目标上限”的最大尺寸。
     let scale = find_scale(min_scale, |s| {
         encode_png_at(&base_rgba, s, 256)
-            .map(|(bytes, _)| bytes.len() as u64 <= ACCEPT_HIGH)
+            .map(|(bytes, _)| bytes.len() as u64 <= accept_high)
             .unwrap_or(false)
     });
 
     let mut rgba = resize_rgba(&base_rgba, scale, 1);
     let (mut bytes, mut used_colors) = encode_png_palette(&rgba, 256)?;
 
-    if bytes.len() as u64 > ACCEPT_HIGH {
+    if bytes.len() as u64 > accept_high {
         // 尺寸已经是合适的，尝试减少颜色数。
         let mut chosen = None;
         for colors in [256usize, 192, 128, 96, 64, 48, 32, 24, 16, 12, 8, 6, 4, 2] {
@@ -317,7 +409,7 @@ fn compress_png(base: &DynamicImage) -> Result<(Vec<u8>, u32, u32, String), Stri
                 continue;
             }
             let (candidate, used) = encode_png_palette(&rgba, colors)?;
-            if candidate.len() as u64 <= ACCEPT_HIGH {
+            if candidate.len() as u64 <= accept_high {
                 chosen = Some((candidate, used));
                 break;
             }
@@ -330,7 +422,7 @@ fn compress_png(base: &DynamicImage) -> Result<(Vec<u8>, u32, u32, String), Stri
 
     // 极端兜底：继续缩小，直到回到可接受上限。
     let mut current_scale = scale;
-    while bytes.len() as u64 > ACCEPT_HIGH && current_scale > 0.03 {
+    while bytes.len() as u64 > accept_high && current_scale > 0.03 {
         current_scale *= 0.75;
         rgba = resize_rgba(&base_rgba, current_scale, FALLBACK_SHORT_EDGE);
         let (candidate, used) = encode_png_palette(&rgba, 64)?;
@@ -338,10 +430,11 @@ fn compress_png(base: &DynamicImage) -> Result<(Vec<u8>, u32, u32, String), Stri
         used_colors = used;
     }
 
-    if bytes.len() as u64 > HARD_MAX {
+    if bytes.len() as u64 > mode.hard_max() {
         return Err(format!(
-            "压缩结果仍有 {} KB，超过 100 KB 上限",
-            bytes.len() / 1024
+            "压缩结果仍有 {}，超过「{}」模式上限",
+            fmt_bytes(bytes.len() as u64),
+            mode.range_label()
         ));
     }
 
@@ -446,18 +539,18 @@ where
     low
 }
 
-/// 在固定尺寸下，二分搜索能压进 65 KB 的最高质量。
-fn best_quality_at<F>(mut encode: F) -> Result<Option<(Vec<u8>, u8)>, String>
+/// 在固定尺寸下，二分搜索能压进 `accept_high` 的最高质量。
+fn best_quality_at<F>(accept_high: u64, mut encode: F) -> Result<Option<(Vec<u8>, u8)>, String>
 where
     F: FnMut(u8) -> Result<Vec<u8>, String>,
 {
     let highest = encode(QUALITY_MAX)?;
-    if highest.len() as u64 <= ACCEPT_HIGH {
+    if highest.len() as u64 <= accept_high {
         return Ok(Some((highest, QUALITY_MAX)));
     }
 
     let lowest = encode(QUALITY_MIN)?;
-    if lowest.len() as u64 > ACCEPT_HIGH {
+    if lowest.len() as u64 > accept_high {
         return Ok(None);
     }
 
@@ -468,7 +561,7 @@ where
     while low + 1 < high {
         let mid = (low + high) / 2;
         let candidate = encode(mid)?;
-        if candidate.len() as u64 <= ACCEPT_HIGH {
+        if candidate.len() as u64 <= accept_high {
             low = mid;
             best = candidate;
         } else {
@@ -551,22 +644,20 @@ fn backup_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|| "image".to_string());
     let ext = path.extension().map(|e| e.to_string_lossy().to_string());
 
-    for n in 0..10_000 {
-        let name = if n == 0 {
-            format!("{stem}_bak")
-        } else {
-            format!("{stem}_bak_{}", n + 1)
-        };
+    // 重名时继续追加 `_0`，而不是递增序号。
+    let mut name = stem.clone();
+    for _ in 0..10_000 {
         let candidate = match &ext {
-            Some(ext) => parent.join(format!("{name}.{ext}")),
-            None => parent.join(name),
+            Some(ext) => parent.join(format!("{name}_0.{ext}")),
+            None => parent.join(format!("{name}_0")),
         };
         if !candidate.exists() {
             return candidate;
         }
+        name.push_str("_0");
     }
 
-    parent.join(format!("{stem}_bak_{}", std::process::id()))
+    parent.join(format!("{stem}_0_{}", std::process::id()))
 }
 
 fn temp_path(path: &Path) -> PathBuf {
@@ -632,13 +723,14 @@ mod tests {
     fn jpeg_reaches_target_and_keeps_backup() {
         let dir = temp_dir("jpg");
         let path = dir.join("photo.jpg");
+        let mode = CompressionMode::Low;
 
         let source = DynamicImage::ImageRgb8(noisy_rgb(1800, 1200));
         let bytes = encode_jpeg(&source, 95).unwrap();
-        assert!(bytes.len() as u64 > ACCEPT_HIGH);
+        assert!(bytes.len() as u64 > mode.accept_high());
         fs::write(&path, &bytes).unwrap();
 
-        let result = compress_file(&path).unwrap();
+        let result = compress_file(&path, mode).unwrap();
         println!(
             "jpg: {} -> {} bytes, {}x{} -> {}x{}, {}",
             result.original_bytes,
@@ -651,14 +743,14 @@ mod tests {
         );
         assert!(!result.skipped);
         assert!(
-            result.output_bytes <= ACCEPT_HIGH,
+            result.output_bytes <= mode.accept_high(),
             "output={}",
             result.output_bytes
         );
         assert!(result.output_bytes < result.original_bytes);
         let backup = result.backup.as_ref().unwrap();
         assert!(backup.exists());
-        assert_eq!(backup.file_name().unwrap(), "photo_bak.jpg");
+        assert_eq!(backup.file_name().unwrap(), "photo_0.jpg");
         assert!(path.exists());
         assert!(result.output_width < result.original_width);
 
@@ -672,6 +764,7 @@ mod tests {
     fn png_stays_png_and_preserves_alpha() {
         let dir = temp_dir("png");
         let path = dir.join("logo.png");
+        let mode = CompressionMode::Low;
 
         let mut img = RgbaImage::new(1600, 1100);
         let mut seed = 0x9E37_79B9u32;
@@ -684,9 +777,9 @@ mod tests {
             *pixel = Rgba([r, g, b, alpha]);
         }
         write_truecolor_png(&path, &img);
-        assert!(fs::metadata(&path).unwrap().len() > ACCEPT_HIGH);
+        assert!(fs::metadata(&path).unwrap().len() > mode.accept_high());
 
-        let result = compress_file(&path).unwrap();
+        let result = compress_file(&path, mode).unwrap();
         println!(
             "png: {} -> {} bytes, {}x{} -> {}x{}, {}",
             result.original_bytes,
@@ -699,7 +792,7 @@ mod tests {
         );
         assert!(!result.skipped);
         assert!(
-            result.output_bytes <= ACCEPT_HIGH,
+            result.output_bytes <= mode.accept_high(),
             "output={}",
             result.output_bytes
         );
@@ -717,16 +810,50 @@ mod tests {
     fn small_file_is_not_modified() {
         let dir = temp_dir("skip");
         let path = dir.join("small.jpg");
+        let mode = CompressionMode::Low;
 
         let source = DynamicImage::ImageRgb8(noisy_rgb(320, 200));
         let bytes = encode_jpeg(&source, 55).unwrap();
-        assert!(bytes.len() as u64 <= ACCEPT_HIGH);
+        assert!(bytes.len() as u64 <= mode.accept_high());
         fs::write(&path, &bytes).unwrap();
 
-        let result = compress_file(&path).unwrap();
+        let result = compress_file(&path, mode).unwrap();
         assert!(result.skipped);
         assert!(result.backup.is_none());
         assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_mode_caps_at_upper_limit() {
+        let dir = temp_dir("high");
+        let path = dir.join("big.jpg");
+        let mode = CompressionMode::High;
+
+        let source = DynamicImage::ImageRgb8(noisy_rgb(5200, 3600));
+        let bytes = encode_jpeg(&source, 95).unwrap();
+        assert!(bytes.len() as u64 > mode.accept_high());
+        fs::write(&path, &bytes).unwrap();
+
+        let result = compress_file(&path, mode).unwrap();
+        println!(
+            "high: {} -> {} bytes, {}x{} -> {}x{}, {}",
+            result.original_bytes,
+            result.output_bytes,
+            result.original_width,
+            result.original_height,
+            result.output_width,
+            result.output_height,
+            result.note
+        );
+        assert!(!result.skipped);
+        assert!(
+            result.output_bytes <= mode.accept_high(),
+            "output={}",
+            result.output_bytes
+        );
+        assert!(result.output_bytes < result.original_bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -736,10 +863,10 @@ mod tests {
         let dir = temp_dir("backup");
         let path = dir.join("photo.jpg");
         fs::write(&path, b"x").unwrap();
-        fs::write(dir.join("photo_bak.jpg"), b"old").unwrap();
+        fs::write(dir.join("photo_0.jpg"), b"old").unwrap();
 
         let backup = backup_path(&path);
-        assert_eq!(backup.file_name().unwrap(), "photo_bak_2.jpg");
+        assert_eq!(backup.file_name().unwrap(), "photo_0_0.jpg");
 
         let _ = fs::remove_dir_all(&dir);
     }
