@@ -9,6 +9,7 @@
 //! - JPG：优先保留分辨率，二分搜索 JPEG 质量；如果质量太低仍超标，再按比例缩小尺寸。
 //! - PNG：继续输出 PNG（保留透明通道），用调色板量化 + 必要缩放控制体积。
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -37,8 +38,9 @@ pub enum CompressionMode {
 }
 
 impl CompressionMode {
+    /// 界面上的排列顺序：低在左，高在右。
     pub const ALL: [CompressionMode; 3] =
-        [CompressionMode::High, CompressionMode::Medium, CompressionMode::Low];
+        [CompressionMode::Low, CompressionMode::Medium, CompressionMode::High];
 
     /// 界面上的短标签（高 / 中 / 低）。
     pub fn label(&self) -> &'static str {
@@ -326,8 +328,12 @@ fn compress_jpeg(
     Ok((bytes, width, height, format!("JPEG 质量 {quality}")))
 }
 
+/// 尺寸探测用的轻量编码：使用更快的 Triangle 滤镜，避免反复做昂贵的 Lanczos3 缩放。
 fn encode_jpeg_at(base: &DynamicImage, scale: f64, quality: u8) -> Result<Vec<u8>, String> {
-    let img = resize_dynamic(base, scale);
+    if scale >= 0.999 {
+        return encode_jpeg(base, quality);
+    }
+    let img = resize_dynamic_with(base, scale, FilterType::Triangle);
     encode_jpeg(&img, quality)
 }
 
@@ -362,6 +368,12 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
                 JpegColorType::Luma,
             )
         }
+        DynamicImage::ImageRgb8(rgb) => encoder.encode(
+            rgb.as_raw(),
+            width as u16,
+            height as u16,
+            JpegColorType::Rgb,
+        ),
         _ => {
             let rgb = img.to_rgb8();
             encoder.encode(
@@ -389,42 +401,60 @@ fn compress_png(
 
     let (width, height) = base.dimensions();
     let base_rgba = base.to_rgba8();
+    // 不透明图片可以跳掉预乘/反预乘，能省下不少时间。
+    let has_alpha = base_rgba.pixels().any(|pixel| pixel[3] != 255);
     let min_scale = min_scale_for(width, height, MIN_SHORT_EDGE);
 
-    // 找到“256 色 PNG 能压进目标上限”的最大尺寸。
+    // 尺寸探测用快速缩放 + 快速压缩，最终输出仍然使用高质量设置。
     let scale = find_scale(min_scale, |s| {
-        encode_png_at(&base_rgba, s, 256)
+        encode_png_probe_at(&base_rgba, s, 256, has_alpha)
             .map(|(bytes, _)| bytes.len() as u64 <= accept_high)
             .unwrap_or(false)
     });
 
-    let mut rgba = resize_rgba(&base_rgba, scale, 1);
+    let mut rgba = resize_rgba(
+        &base_rgba,
+        scale,
+        1,
+        FilterType::Lanczos3,
+        has_alpha,
+    );
     let (mut bytes, mut used_colors) = encode_png_palette(&rgba, 256)?;
 
     if bytes.len() as u64 > accept_high {
-        // 尺寸已经是合适的，尝试减少颜色数。
+        // 先用快速压缩找出合适的颜色数，最后只做一次高质量编码。
+        let target = accept_high.saturating_sub(accept_high / 50);
         let mut chosen = None;
-        for colors in [256usize, 192, 128, 96, 64, 48, 32, 24, 16, 12, 8, 6, 4, 2] {
-            if colors > 256 {
-                continue;
-            }
-            let (candidate, used) = encode_png_palette(&rgba, colors)?;
-            if candidate.len() as u64 <= accept_high {
-                chosen = Some((candidate, used));
+        for colors in [192usize, 128, 96, 64, 48, 32, 24, 16, 12, 8, 6, 4, 2] {
+            let (candidate, _) = encode_png_palette_probe(&rgba, colors)?;
+            if candidate.len() as u64 <= target {
+                chosen = Some(colors);
                 break;
             }
         }
-        if let Some((candidate, used)) = chosen {
-            bytes = candidate;
-            used_colors = used;
+        if let Some(colors) = chosen {
+            let (candidate, used) = encode_png_palette(&rgba, colors)?;
+            if candidate.len() as u64 <= accept_high {
+                bytes = candidate;
+                used_colors = used;
+            }
         }
     }
 
-    // 极端兜底：继续缩小，直到回到可接受上限。
+    // 极端兜底：按体积比例一次性估计新尺寸，避免反复全图缩放。
     let mut current_scale = scale;
-    while bytes.len() as u64 > accept_high && current_scale > 0.03 {
-        current_scale *= 0.75;
-        rgba = resize_rgba(&base_rgba, current_scale, FALLBACK_SHORT_EDGE);
+    let mut attempts = 0;
+    while bytes.len() as u64 > accept_high && current_scale > 0.03 && attempts < 4 {
+        attempts += 1;
+        let ratio = (accept_high as f64 / bytes.len().max(1) as f64).sqrt() * 0.92;
+        current_scale = (current_scale * ratio.clamp(0.5, 0.95)).max(0.03);
+        rgba = resize_rgba(
+            &base_rgba,
+            current_scale,
+            FALLBACK_SHORT_EDGE,
+            FilterType::Triangle,
+            has_alpha,
+        );
         let (candidate, used) = encode_png_palette(&rgba, 64)?;
         bytes = candidate;
         used_colors = used;
@@ -442,15 +472,46 @@ fn compress_png(
     Ok((bytes, width, height, format!("PNG {used_colors} 色")))
 }
 
-fn encode_png_at(base: &RgbaImage, scale: f64, colors: usize) -> Result<(Vec<u8>, usize), String> {
-    let rgba = resize_rgba(base, scale, 1);
-    encode_png_palette(&rgba, colors)
+/// 尺寸探测：快速缩放 + 快速压缩，结果只用来判断是否放得下。
+fn encode_png_probe_at(
+    base: &RgbaImage,
+    scale: f64,
+    colors: usize,
+    has_alpha: bool,
+) -> Result<(Vec<u8>, usize), String> {
+    let rgba: Cow<'_, RgbaImage> = if scale >= 0.999 {
+        Cow::Borrowed(base)
+    } else {
+        Cow::Owned(resize_rgba(
+            base,
+            scale,
+            1,
+            FilterType::Triangle,
+            has_alpha,
+        ))
+    };
+    encode_png_palette_probe(&rgba, colors)
+}
+
+/// 最终输出：使用高质量压缩和正常量化采样。
+fn encode_png_palette(img: &RgbaImage, colors: usize) -> Result<(Vec<u8>, usize), String> {
+    encode_png_palette_with(img, colors, png::Compression::High, false)
+}
+
+/// 探测用：快速压缩 + 更稀疏的量化采样，只关心大概体积。
+fn encode_png_palette_probe(img: &RgbaImage, colors: usize) -> Result<(Vec<u8>, usize), String> {
+    encode_png_palette_with(img, colors, png::Compression::Fast, true)
 }
 
 /// 把 RGBA 图片量化成 8-bit 调色板 PNG。
 ///
 /// 返回 `(PNG 字节, 实际使用的颜色数)`。
-fn encode_png_palette(img: &RgbaImage, colors: usize) -> Result<(Vec<u8>, usize), String> {
+fn encode_png_palette_with(
+    img: &RgbaImage,
+    colors: usize,
+    compression: png::Compression,
+    probe: bool,
+) -> Result<(Vec<u8>, usize), String> {
     let (width, height) = img.dimensions();
     if width == 0 || height == 0 {
         return Err("图片尺寸为空".to_string());
@@ -459,8 +520,14 @@ fn encode_png_palette(img: &RgbaImage, colors: usize) -> Result<(Vec<u8>, usize)
     let pixel_count = width as usize * height as usize;
     let colors = colors.clamp(2, 256).min(pixel_count.max(2));
 
-    // 小图用更密的采样，大图适当采样以控制耗时。
-    let sample_factor = if pixel_count > 400_000 { 10 } else { 1 };
+    // 小图用更密的采样，大图适当采样以控制耗时；探测时进一步降低采样密度。
+    let sample_factor = if probe {
+        if pixel_count > 100_000 { 24 } else { 4 }
+    } else if pixel_count > 400_000 {
+        10
+    } else {
+        1
+    };
     let quantizer = NeuQuant::new(sample_factor, colors, img.as_raw());
 
     // 直接按调色板量化每个像素，避免依赖 image 内部的 color_quant 版本。
@@ -496,7 +563,7 @@ fn encode_png_palette(img: &RgbaImage, colors: usize) -> Result<(Vec<u8>, usize)
         if has_alpha {
             encoder.set_trns(transparency);
         }
-        encoder.set_compression(png::Compression::High);
+        encoder.set_compression(compression);
 
         let mut writer = encoder
             .write_header()
@@ -528,7 +595,8 @@ where
 
     let mut low = min_scale;
     let mut high = 1.0;
-    for _ in 0..7 {
+    // 5 次已足够接近最大尺寸，缩小的收益有限，减少探测次数换取速度。
+    for _ in 0..5 {
         let mid = (low + high) / 2.0;
         if fits(mid) {
             low = mid;
@@ -578,6 +646,10 @@ fn min_scale_for(width: u32, height: u32, min_short_edge: u32) -> f64 {
 }
 
 fn resize_dynamic(base: &DynamicImage, scale: f64) -> DynamicImage {
+    resize_dynamic_with(base, scale, FilterType::Lanczos3)
+}
+
+fn resize_dynamic_with(base: &DynamicImage, scale: f64, filter: FilterType) -> DynamicImage {
     let (width, height) = base.dimensions();
     let max_dimension_scale = (65_000.0 / width.max(height).max(1) as f64).min(1.0);
     let scale = scale.clamp(0.01, max_dimension_scale);
@@ -587,11 +659,17 @@ fn resize_dynamic(base: &DynamicImage, scale: f64) -> DynamicImage {
     if new_width == width && new_height == height {
         base.clone()
     } else {
-        base.resize_exact(new_width, new_height, FilterType::Lanczos3)
+        base.resize_exact(new_width, new_height, filter)
     }
 }
 
-fn resize_rgba(base: &RgbaImage, scale: f64, min_short_edge: u32) -> RgbaImage {
+fn resize_rgba(
+    base: &RgbaImage,
+    scale: f64,
+    min_short_edge: u32,
+    filter: FilterType,
+    has_alpha: bool,
+) -> RgbaImage {
     let (width, height) = base.dimensions();
     let short_edge = width.min(height).max(1);
     let floor_scale = if scale < 0.25 {
@@ -607,6 +685,11 @@ fn resize_rgba(base: &RgbaImage, scale: f64, min_short_edge: u32) -> RgbaImage {
         return base.clone();
     }
 
+    // 不透明图片不需要预乘/反预乘，直接缩放。
+    if !has_alpha {
+        return imageops::resize(base, new_width, new_height, filter);
+    }
+
     // 先预乘 alpha 再缩放，避免透明背景的 RGB 在插值时产生黑边。
     let mut premultiplied = RgbaImage::new(width, height);
     for (source, target) in base.pixels().zip(premultiplied.pixels_mut()) {
@@ -617,7 +700,7 @@ fn resize_rgba(base: &RgbaImage, scale: f64, min_short_edge: u32) -> RgbaImage {
         target[3] = source[3];
     }
 
-    let mut resized = imageops::resize(&premultiplied, new_width, new_height, FilterType::Lanczos3);
+    let mut resized = imageops::resize(&premultiplied, new_width, new_height, filter);
 
     for pixel in resized.pixels_mut() {
         let alpha = pixel[3] as u32;

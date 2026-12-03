@@ -5,6 +5,7 @@
 //! - 后台线程压缩，窗口不卡死
 //! - 完成后可直接打开所在文件夹
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,8 +21,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
@@ -51,12 +52,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::compress::{self, CompressionMode, CompressionResult};
 
 const APP_CLASS: PCWSTR = w!("TinyImageWindow");
-const WM_APP_DONE: u32 = WM_APP + 1;
+const WM_APP_PROGRESS: u32 = WM_APP + 1;
+const WM_APP_DONE: u32 = WM_APP + 2;
 
 const BASE_WIDTH: f32 = 660.0;
 const BASE_HEIGHT: f32 = 510.0;
 
-static WORKER_RESULT: Mutex<Option<Result<CompressionResult, String>>> = Mutex::new(None);
+type FileResult = (PathBuf, Result<CompressionResult, String>);
+
+/// 后台线程通过队列把进度和最终结果送回 UI 线程，避免消息与状态错位。
+enum WorkerMessage {
+    Progress {
+        index: usize,
+        total: usize,
+        path: PathBuf,
+    },
+    Done {
+        results: Vec<FileResult>,
+        mode: CompressionMode,
+    },
+}
+
+static WORKER_MESSAGES: Mutex<VecDeque<WorkerMessage>> = Mutex::new(VecDeque::new());
 
 // ---------------------------------------------------------------------------
 // 颜色与字体
@@ -219,8 +236,8 @@ impl Ui {
             output: None,
             subtitle: subtitle_text(CompressionMode::Medium),
             file_line: "尚未选择图片".to_string(),
-            result_line: "拖入图片，几秒完成".to_string(),
-            detail_line: "支持 PNG / JPG / JPEG · 一次一张 · 原图自动备份".to_string(),
+            result_line: "拖入图片（可多张），几秒完成".to_string(),
+            detail_line: "支持 PNG / JPG / JPEG · 可批量 · 原图自动备份".to_string(),
             result_color: TEXT,
         };
         ui.relayout(hwnd);
@@ -376,7 +393,7 @@ impl Ui {
         );
         draw_text(
             hdc,
-            "把 PNG / JPG / JPEG 拖到这里",
+            "把多张 PNG / JPG / JPEG 拖到这里",
             RECT {
                 left: self.drop_rect.left,
                 top: sc(186.0, s),
@@ -672,44 +689,94 @@ fn round_rect(
 // 压缩任务与文件操作
 // ---------------------------------------------------------------------------
 
-unsafe fn start_compress(hwnd: HWND, ui: &mut Ui, path: PathBuf) {
+unsafe fn start_compress(hwnd: HWND, ui: &mut Ui, paths: Vec<PathBuf>) {
     if ui.busy {
-        ui.detail_line = "正在处理上一张图片，请稍候…".to_string();
+        ui.detail_line = "正在处理上一批图片，请稍候…".to_string();
         let _ = InvalidateRect(Some(hwnd), None, false);
         return;
     }
 
-    // 命令行传入相对路径时，转成绝对路径，方便完成后定位文件。
-    let path = match std::path::absolute(&path) {
-        Ok(path) => path,
-        Err(_) => path,
-    };
+    // 相对路径转成绝对路径，方便完成后定位文件；同时过滤掉不存在的项。
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if path.is_file() {
+            files.push(path);
+        }
+    }
 
-    let name = file_name(&path);
-    let size = std::fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    if files.is_empty() {
+        ui.file_line = "没有可处理的图片".to_string();
+        ui.result_line = "未选择有效的图片文件".to_string();
+        ui.detail_line = "只支持 .png / .jpg / .jpeg 文件".to_string();
+        ui.result_color = ERROR;
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
+
+    let total = files.len();
     let mode = ui.mode;
 
     ui.busy = true;
     ui.hover = Hit::None;
     ui.pressed = None;
     ui.output = None;
-    ui.file_line = format!("{name} · {}", format_bytes(size));
-    ui.result_line = "正在压缩…".to_string();
-    ui.detail_line = "正在分析画质与体积，请稍候…".to_string();
+    if total == 1 {
+        let name = file_name(&files[0]);
+        let size = std::fs::metadata(&files[0])
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        ui.file_line = format!("{name} · {}", format_bytes(size));
+        ui.result_line = "正在压缩…".to_string();
+        ui.detail_line = "正在分析画质与体积，请稍候…".to_string();
+    } else {
+        ui.file_line = format!("已选择 {total} 张图片");
+        ui.result_line = format!("正在压缩 1/{total}…");
+        ui.detail_line = "批量处理中，窗口不会卡住…".to_string();
+    }
     ui.result_color = ACCENT;
     let _ = InvalidateRect(Some(hwnd), None, false);
 
     let raw_hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let result = compress::compress_file(&path, mode);
-        if let Ok(mut slot) = WORKER_RESULT.lock() {
-            *slot = Some(result);
-        }
         let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+        let mut results = Vec::with_capacity(total);
+
+        for (index, path) in files.iter().enumerate() {
+            if let Ok(mut queue) = WORKER_MESSAGES.lock() {
+                queue.push_back(WorkerMessage::Progress {
+                    index,
+                    total,
+                    path: path.clone(),
+                });
+            }
+            let _ = PostMessageW(Some(hwnd), WM_APP_PROGRESS, WPARAM(0), LPARAM(0));
+
+            results.push((path.clone(), compress::compress_file(path, mode)));
+        }
+
+        if let Ok(mut queue) = WORKER_MESSAGES.lock() {
+            queue.push_back(WorkerMessage::Done { results, mode });
+        }
         let _ = PostMessageW(Some(hwnd), WM_APP_DONE, WPARAM(0), LPARAM(0));
     });
+}
+
+unsafe fn apply_progress(
+    hwnd: HWND,
+    ui: &mut Ui,
+    index: usize,
+    total: usize,
+    path: &Path,
+) {
+    if total <= 1 {
+        return;
+    }
+    ui.file_line = format!("第 {}/{} 张 · {}", index + 1, total, file_name(path));
+    ui.result_line = format!("正在压缩 {}/{}…", index + 1, total);
+    ui.detail_line = "批量处理中，窗口不会卡住…".to_string();
+    ui.result_color = ACCENT;
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 unsafe fn finish_compress(hwnd: HWND, ui: &mut Ui) {
@@ -717,10 +784,129 @@ unsafe fn finish_compress(hwnd: HWND, ui: &mut Ui) {
     ui.pressed = None;
     ui.hover = Hit::None;
 
-    let result = WORKER_RESULT.lock().ok().and_then(|mut slot| slot.take());
+    let message = WORKER_MESSAGES.lock().ok().and_then(|mut queue| {
+        // 正常情况下队首就是 Done；跳过队列里可能残留的进度消息。
+        while let Some(message) = queue.pop_front() {
+            if let WorkerMessage::Done { .. } = message {
+                return Some(message);
+            }
+        }
+        None
+    });
 
+    match message {
+        Some(WorkerMessage::Done { results, mode }) => finish_batch(hwnd, ui, results, mode),
+        Some(WorkerMessage::Progress { .. }) | None => {
+            ui.output = None;
+            ui.result_line = "压缩失败".to_string();
+            ui.detail_line = "后台任务没有返回结果，请重试".to_string();
+            ui.result_color = ERROR;
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+unsafe fn finish_batch(hwnd: HWND, ui: &mut Ui, results: Vec<FileResult>, mode: CompressionMode) {
+    if results.len() == 1 {
+        let (_, result) = results.into_iter().next().unwrap();
+        finish_single(hwnd, ui, result, mode);
+        return;
+    }
+
+    let total = results.len();
+    let mut compressed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut original_total = 0u64;
+    let mut output_total = 0u64;
+    let mut first_output: Option<PathBuf> = None;
+    let mut first_error: Option<(String, String)> = None;
+
+    for (path, result) in results {
+        match result {
+            Ok(result) => {
+                if first_output.is_none() {
+                    first_output = Some(result.path.clone());
+                }
+                if result.skipped {
+                    skipped += 1;
+                } else {
+                    compressed += 1;
+                    original_total += result.original_bytes;
+                    output_total += result.output_bytes;
+                }
+            }
+            Err(error) => {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some((file_name(&path), error));
+                }
+            }
+        }
+    }
+
+    let saved = original_total.saturating_sub(output_total);
+    let saved_percent = if original_total == 0 {
+        0.0
+    } else {
+        saved as f64 / original_total as f64 * 100.0
+    };
+
+    ui.output = first_output;
+    ui.file_line = format!("共 {total} 张图片 · {}", mode.label());
+
+    if failed == total {
+        ui.result_line = format!("{total} 张全部失败");
+        ui.result_color = ERROR;
+    } else if compressed == 0 && failed == 0 {
+        ui.result_line = "无需压缩".to_string();
+        ui.result_color = SUCCESS;
+    } else if failed > 0 {
+        ui.result_line = format!("完成 {} 张 · {failed} 张失败", total - failed);
+        ui.result_color = ERROR;
+    } else {
+        ui.result_line = format!("完成 {compressed} 张 · 节省 {}", format_bytes(saved));
+        ui.result_color = SUCCESS;
+    }
+
+    let mut detail = if compressed > 0 {
+        format!(
+            "成功压缩 {compressed} 张，节省 {}（{:.0}%）",
+            format_bytes(saved),
+            saved_percent
+        )
+    } else if failed == 0 {
+        format!(
+            "所有图片都已在目标范围（{}）内，未修改任何文件",
+            mode.range_label()
+        )
+    } else {
+        "没有成功压缩的图片".to_string()
+    };
+
+    if skipped > 0 {
+        detail.push_str(&format!(" · 无需压缩 {skipped} 张"));
+    }
+    if let Some((name, error)) = first_error {
+        if failed > 1 {
+            detail.push_str(&format!("\n失败 {failed} 张，例如 {name}：{error}"));
+        } else {
+            detail.push_str(&format!("\n失败：{name} — {error}"));
+        }
+    }
+    ui.detail_line = detail;
+
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn finish_single(
+    hwnd: HWND,
+    ui: &mut Ui,
+    result: Result<CompressionResult, String>,
+    mode: CompressionMode,
+) {
     match result {
-        Some(Ok(result)) => {
+        Ok(result) => {
             let name = file_name(&result.path);
             ui.output = Some(result.path.clone());
             ui.file_line = format!(
@@ -734,7 +920,9 @@ unsafe fn finish_compress(hwnd: HWND, ui: &mut Ui) {
                 ui.result_line = "无需压缩".to_string();
                 ui.detail_line = format!(
                     "{}×{} · 原图已在目标范围（{}）内，未修改任何文件",
-                    result.output_width, result.output_height, ui.mode.range_label()
+                    result.output_width,
+                    result.output_height,
+                    mode.range_label()
                 );
                 ui.result_color = SUCCESS;
             } else {
@@ -759,21 +947,53 @@ unsafe fn finish_compress(hwnd: HWND, ui: &mut Ui) {
                 ui.result_color = SUCCESS;
             }
         }
-        Some(Err(error)) => {
+        Err(error) => {
             ui.output = None;
             ui.result_line = "压缩失败".to_string();
             ui.detail_line = error;
             ui.result_color = ERROR;
         }
-        None => {
-            ui.output = None;
-            ui.result_line = "压缩失败".to_string();
-            ui.detail_line = "后台任务没有返回结果，请重试".to_string();
-            ui.result_color = ERROR;
-        }
     }
 
     let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// 解析 `GetOpenFileNameW` 在多选模式下返回的“目录\0文件1\0文件2\0\0”格式。
+fn parse_open_file_names(buffer: &[u16]) -> Vec<PathBuf> {
+    let first_end = buffer
+        .iter()
+        .position(|&value| value == 0)
+        .unwrap_or(buffer.len());
+    if first_end == 0 {
+        return Vec::new();
+    }
+
+    let first = String::from_utf16_lossy(&buffer[..first_end]);
+    let mut rest = &buffer[(first_end + 1).min(buffer.len())..];
+    let mut names = Vec::new();
+
+    loop {
+        let name_end = match rest.iter().position(|&value| value == 0) {
+            Some(index) => index,
+            None => break,
+        };
+        if name_end == 0 {
+            break;
+        }
+        names.push(String::from_utf16_lossy(&rest[..name_end]));
+        rest = &rest[(name_end + 1).min(rest.len())..];
+    }
+
+    if names.is_empty() {
+        // 单选时直接返回完整路径。
+        vec![PathBuf::from(first)]
+    } else {
+        let directory = PathBuf::from(first);
+        names
+            .into_iter()
+            .map(|name| directory.join(name))
+            .collect()
+    }
 }
 
 unsafe fn pick_file(hwnd: HWND, ui: &mut Ui) {
@@ -785,7 +1005,7 @@ unsafe fn pick_file(hwnd: HWND, ui: &mut Ui) {
         "图片文件 (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0所有文件 (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
-    let mut buffer = vec![0u16; 32768];
+    let mut buffer = vec![0u16; 65536];
 
     let mut dialog: OPENFILENAMEW = std::mem::zeroed();
     dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -793,17 +1013,17 @@ unsafe fn pick_file(hwnd: HWND, ui: &mut Ui) {
     dialog.lpstrFilter = PCWSTR(filter.as_ptr());
     dialog.lpstrFile = PWSTR(buffer.as_mut_ptr());
     dialog.nMaxFile = buffer.len() as u32;
-    dialog.lpstrTitle = w!("选择要压缩的图片");
-    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+    dialog.lpstrTitle = w!("选择要压缩的图片（可多选）");
+    dialog.Flags = OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_EXPLORER
+        | OFN_NOCHANGEDIR
+        | OFN_ALLOWMULTISELECT;
 
     if GetOpenFileNameW(&mut dialog).as_bool() {
-        let length = buffer
-            .iter()
-            .position(|&value| value == 0)
-            .unwrap_or(buffer.len());
-        if length > 0 {
-            let path = PathBuf::from(String::from_utf16_lossy(&buffer[..length]));
-            start_compress(hwnd, ui, path);
+        let paths = parse_open_file_names(&buffer);
+        if !paths.is_empty() {
+            start_compress(hwnd, ui, paths);
         }
     }
 }
@@ -816,20 +1036,22 @@ unsafe fn handle_drop(hwnd: HWND, ui: &mut Ui, wparam: WPARAM) {
         return;
     }
 
-    let length = DragQueryFileW(hdrop, 0, None) as usize;
-    let mut buffer = vec![0u16; length + 1];
-    DragQueryFileW(hdrop, 0, Some(&mut buffer));
+    let mut paths = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let length = DragQueryFileW(hdrop, index, None) as usize;
+        if length == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; length + 1];
+        DragQueryFileW(hdrop, index, Some(&mut buffer));
+        paths.push(PathBuf::from(String::from_utf16_lossy(
+            &buffer[..length],
+        )));
+    }
     DragFinish(hdrop);
 
-    if length == 0 {
-        return;
-    }
-
-    let path = PathBuf::from(String::from_utf16_lossy(&buffer[..length]));
-    start_compress(hwnd, ui, path);
-    if count > 1 {
-        ui.detail_line = "一次只处理一张，已选择第一张，正在压缩…".to_string();
-        let _ = InvalidateRect(Some(hwnd), None, false);
+    if !paths.is_empty() {
+        start_compress(hwnd, ui, paths);
     }
 }
 
@@ -1066,7 +1288,7 @@ unsafe extern "system" fn wndproc(
         WM_DROPFILES => {
             if let Some(ui) = ui_mut(hwnd) {
                 if ui.busy {
-                    ui.detail_line = "正在处理上一张图片，请稍候…".to_string();
+                    ui.detail_line = "正在处理上一批图片，请稍候…".to_string();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     DragFinish(HDROP(wparam.0 as *mut std::ffi::c_void));
                 } else {
@@ -1074,6 +1296,23 @@ unsafe extern "system" fn wndproc(
                 }
             } else {
                 DragFinish(HDROP(wparam.0 as *mut std::ffi::c_void));
+            }
+            LRESULT(0)
+        }
+        WM_APP_PROGRESS => {
+            if let Some(ui) = ui_mut(hwnd) {
+                let message = WORKER_MESSAGES
+                    .lock()
+                    .ok()
+                    .and_then(|mut queue| queue.pop_front());
+                if let Some(WorkerMessage::Progress {
+                    index,
+                    total,
+                    path,
+                }) = message
+                {
+                    apply_progress(hwnd, ui, index, total, &path);
+                }
             }
             LRESULT(0)
         }
@@ -1258,9 +1497,10 @@ pub fn run() -> Result<(), String> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
 
-        if let Some(argument) = std::env::args_os().nth(1) {
+        let arguments: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        if !arguments.is_empty() {
             if let Some(ui) = ui_mut(hwnd) {
-                start_compress(hwnd, ui, PathBuf::from(argument));
+                start_compress(hwnd, ui, arguments);
             }
         }
 
@@ -1287,5 +1527,39 @@ pub fn show_error(message: &str) {
             w!("tinyimage"),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(parts: &[&str]) -> Vec<u16> {
+        let mut buffer = Vec::new();
+        for part in parts {
+            buffer.extend(part.encode_utf16());
+            buffer.push(0);
+        }
+        buffer.push(0);
+        buffer
+    }
+
+    #[test]
+    fn parses_single_selection() {
+        let buffer = wide(&[r"C:\pics\a.jpg"]);
+        assert_eq!(
+            parse_open_file_names(&buffer),
+            vec![PathBuf::from(r"C:\pics\a.jpg")]
+        );
+    }
+
+    #[test]
+    fn parses_multiple_selection() {
+        let buffer = wide(&[r"C:\pics", "a.jpg", "b.png", "c.jpeg"]);
+        let paths = parse_open_file_names(&buffer);
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0], PathBuf::from(r"C:\pics\a.jpg"));
+        assert_eq!(paths[1], PathBuf::from(r"C:\pics\b.png"));
+        assert_eq!(paths[2], PathBuf::from(r"C:\pics\c.jpeg"));
     }
 }

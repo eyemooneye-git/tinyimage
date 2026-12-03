@@ -28,7 +28,8 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [profile.release]
-opt-level = "z"
+# 图像缩放/量化是计算密集型，优先速度而不是极限体积。
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
